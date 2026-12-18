@@ -9,7 +9,14 @@ A Windows program that adds an enhanced clipboard.
 - You can create a note directly from the menu
 - Also supports images
 - Has various pop-up window settings
+- It is open source with a permissive license.
 - And much more
+
+# License
+
+Distributed under MIT License
+
+[License File](https://github.com/iamtowvee/bcw/blob/main/LICENSE)
 
 # Building
 
