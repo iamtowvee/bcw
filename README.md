@@ -2,8 +2,14 @@
 
 A Windows program that adds an enhanced clipboard.
 
-How BloomClipWindow is better than the standard Windows clipboard:
-- 
+#### How BloomClipWindow is better than the standard Windows clipboard:
+- More obvious highlighting of "Pinned"
+- Unlimited note history
+- There is a built-in note editor
+- You can create a note directly from the menu
+- Also supports images
+- Has various pop-up window settings
+- And much more
 
 # Building
 
