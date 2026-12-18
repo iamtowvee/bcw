@@ -14,6 +14,11 @@ typedef struct CPRec {
     char *text;
     size_t text_len;
     int format;           // 0 = текст, 1 = картинка (DIB)
+    // Кэш превью для картинок (используется только в UI-слое)
+    void *preview_tex;    // Texture2D* (кастуется в app.c)
+    int preview_w;
+    int preview_h;
+    bool  preview_failed;
 
     time_t copied_at;
     char source_process[CP_PROC_NAME_LEN];

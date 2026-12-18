@@ -54,4 +54,6 @@ void sys_tray_shutdown(void);
 void sys_tray_set_tip(const char *tip);
 bool sys_tray_quit_requested(void);
 
+void sys_open_url(const char *url);
+
 #endif // SYS_H

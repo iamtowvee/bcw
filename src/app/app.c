@@ -87,6 +87,12 @@ typedef struct App {
     bool hscroll_dragging;
     float drag_grab_offset;     // смещение курсора от начала ползунка
     int drag_axis;              // 1 = вертикальный, 2 = горизонтальный
+
+    // Превью картинок
+    bool hover_preview_enabled;   // настройка: показывать увеличенное превью при наведении
+    int  hover_preview_index;     // индекс карточки под курсором (-1 = нет)
+    bool photo_preview_open;      // модальное окно Photo Preview
+    char photo_preview_uuid[CP_UUID_LEN];
 } App;
 
 static App *g_app = NULL;
@@ -243,6 +249,7 @@ static void load_config(App *app) {
     app->win_width = 420;
     app->win_height = 520;
     app->store.restore_session = true;
+    app->hover_preview_enabled = true;
 
     char path[512];
     snprintf(path, sizeof(path), "%s\\%s", sys_user_dir(), CONFIG_PATH);
@@ -264,6 +271,8 @@ static void load_config(App *app) {
                 app->win_width = atoi(line + 10);
             else if (strncmp(line, "win_height=", 11) == 0)
                 app->win_height = atoi(line + 11);
+            else if (strncmp(line, "hover_preview=", 14) == 0)
+                app->hover_preview_enabled = (line[14] == '1');
         }
         fclose(f);
     }
@@ -292,6 +301,7 @@ static void save_config(App *app) {
     fprintf(f, "layout_mode=%d\n", app->layout_mode);
     fprintf(f, "win_width=%d\n", app->win_width);
     fprintf(f, "win_height=%d\n", app->win_height);
+    fprintf(f, "hover_preview=%d\n", app->hover_preview_enabled ? 1 : 0);
     fclose(f);
 }
 
@@ -955,6 +965,12 @@ static void draw_icon_button(App *app, Rectangle btn, const char *fallback, bool
             DrawLineEx((Vector2){ cx, cy - s * 0.45f }, (Vector2){ cx, cy + s * 0.55f }, t, c);
             DrawCircle((int)cx, (int)(cy - s * 0.75f), t * 0.9f, c);
             break;
+        case 5:
+            // домик/репозиторий: крыша + основание
+            DrawLineEx((Vector2){ cx - s, cy - s * 0.2f }, (Vector2){ cx, cy - s }, t, c);
+            DrawLineEx((Vector2){ cx, cy - s }, (Vector2){ cx + s, cy - s * 0.2f }, t, c);
+            DrawRectangleLinesEx((Rectangle){ cx - s * 0.7f, cy - s * 0.2f, s * 1.4f, s * 1.0f }, t, c);
+            break;
     }
 }
 
@@ -998,6 +1014,103 @@ static void multi_delete_all(App *app) {
     multi_clear(app);
 }
 
+static void free_record_preview(CPRec *r) {
+    if (r && r->preview_tex) {
+        Texture2D *ptex = (Texture2D*)r->preview_tex;
+        UnloadTexture(*ptex);
+        free(ptex);
+        r->preview_tex = NULL;
+    }
+}
+
+typedef struct {
+    unsigned int   biSize;
+    int            biWidth;
+    int            biHeight;
+    unsigned short biPlanes;
+    unsigned short biBitCount;
+    unsigned int   biCompression;
+    unsigned int   biSizeImage;
+    int            biXPelsPerMeter;
+    int            biYPelsPerMeter;
+    unsigned int   biClrUsed;
+    unsigned int   biClrImportant;
+} BITMAPINFOHEADER_LOCAL;
+
+static bool dib_to_texture(const unsigned char *dib, size_t dib_size, Texture2D *out_tex) {
+    if (!dib || dib_size < sizeof(BITMAPINFOHEADER_LOCAL)) return false;
+
+    const BITMAPINFOHEADER_LOCAL *bi = (const BITMAPINFOHEADER_LOCAL*)dib;
+    if (bi->biSize < sizeof(BITMAPINFOHEADER_LOCAL)) return false;
+
+    // Поддерживаем: BI_RGB (24/32), BI_BITFIELDS (32)
+    if (bi->biCompression != 0 && bi->biCompression != 3) return false;
+    if (bi->biBitCount != 24 && bi->biBitCount != 32) return false;
+
+    int w = bi->biWidth;
+    int h = bi->biHeight;
+    bool top_down = (h < 0);
+    if (h < 0) h = -h;
+    if (w <= 0 || h <= 0) return false;
+
+    // Защита от гигантских картинок
+    if ((uint64_t)w * (uint64_t)h > (uint64_t)64 * 1024 * 1024) return false;
+
+    int bpp = bi->biBitCount / 8;
+    size_t header_size = bi->biSize;
+
+    // Для BI_BITFIELDS после заголовка идут 3 (или 4) DWORD масок — их нужно пропустить
+    if (bi->biCompression == 3) {
+        size_t masks = 3;
+        // если biSize == 40, маски идут сразу после; если больше — уже внутри заголовка
+        if (bi->biSize == sizeof(BITMAPINFOHEADER_LOCAL)) header_size += masks * sizeof(unsigned int);
+        else if (bi->biSize == sizeof(BITMAPINFOHEADER_LOCAL) + 4 * sizeof(unsigned int)) header_size = bi->biSize;
+        else header_size += masks * sizeof(unsigned int);
+    }
+
+    size_t row_stride = ((size_t)w * bpp + 3) & ~3u;
+    size_t pixels_size = row_stride * (size_t)h;
+    if (header_size + pixels_size > dib_size) return false;
+
+    const unsigned char *px = dib + header_size;
+
+    Image img = GenImageColor(w, h, BLANK);
+    if (!img.data) return false;
+
+    unsigned char *dst = (unsigned char*)img.data;
+    bool any_alpha = false;
+
+    for (int y = 0; y < h; y++) {
+        int src_y = top_down ? y : (h - 1 - y);
+        const unsigned char *row = px + src_y * row_stride;
+        unsigned char *drow = dst + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; x++) {
+            unsigned char b = row[x * bpp + 0];
+            unsigned char g = row[x * bpp + 1];
+            unsigned char r = row[x * bpp + 2];
+            unsigned char a = (bpp == 4) ? row[x * bpp + 3] : 255;
+            if (a != 0) any_alpha = true;
+            drow[x * 4 + 0] = r;
+            drow[x * 4 + 1] = g;
+            drow[x * 4 + 2] = b;
+            drow[x * 4 + 3] = a;
+        }
+    }
+
+    // Для 32-бит с BI_BITFIELDS (или BI_RGB), если все alpha = 0 — считаем непрозрачной
+    if (bpp == 4 && !any_alpha) {
+        for (size_t i = 3; i < (size_t)w * (size_t)h * 4; i += 4)
+            dst[i] = 255;
+    }
+
+    Texture2D tex = LoadTextureFromImage(img);
+    UnloadImage(img);
+    if (tex.id == 0) return false;
+    SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+    *out_tex = tex;
+    return true;
+}
+
 static void draw_record_card(App *app, CPRec *r, Rectangle rect, bool hov, bool modal, bool over_menu, int index) {
     Color bg = hov ? (Color){ 48, 52, 62, 255 } : (Color){ 36, 39, 46, 255 };
     DrawRectangleRounded(rect, 0.15f, 6, bg);
@@ -1012,9 +1125,45 @@ static void draw_record_card(App *app, CPRec *r, Rectangle rect, bool hov, bool 
     float meta_y  = rect.y + (app->compact_view ? title_y - rect.y + title_sz * scale + 1.0f : 32.0f);
 
     if (r->format == 1) {
-        char ibuf[64];
-        snprintf(ibuf, sizeof(ibuf), "<image> %zu bytes", r->text_len);
-        ui_text(app, ibuf, rect.x + pad, title_y, title_sz, RAYWHITE);
+        // ленивая загрузка превью
+        if (r->preview_tex == NULL && !r->preview_failed) {
+            Texture2D tex = {0};
+            if (dib_to_texture((const unsigned char*)r->text, r->text_len, &tex)) {
+                Texture2D *ptex = (Texture2D*)malloc(sizeof(Texture2D));
+                if (ptex) {
+                    *ptex = tex;
+                    r->preview_tex = ptex;
+                    r->preview_w = tex.width;
+                    r->preview_h = tex.height;
+                } else {
+                    UnloadTexture(tex);
+                    r->preview_failed = true;
+                }
+            } else {
+                r->preview_failed = true;
+            }
+        }
+
+        if (r->preview_tex) {
+            Texture2D *ptex = (Texture2D*)r->preview_tex;
+            float avail_w = rect.width - pad * 2.0f;
+            float avail_h = rect.height - pad * 2.0f - 18.0f; // 18px под meta-строку
+            if (avail_h < 16.0f) avail_h = 16.0f;
+            float sc = avail_w / (float)ptex->width;
+            float sc_h = avail_h / (float)ptex->height;
+            if (sc_h < sc) sc = sc_h;
+            float dw = (float)ptex->width * sc;
+            float dh = (float)ptex->height * sc;
+            if (dw > avail_w) dw = avail_w;
+            if (dh > avail_h) dh = avail_h;
+            Rectangle src = { 0, 0, (float)ptex->width, (float)ptex->height };
+            Rectangle dst = { rect.x + pad, rect.y + pad, dw, dh };
+            DrawTexturePro(*ptex, src, dst, (Vector2){ 0, 0 }, 0.0f, RAYWHITE);
+        } else {
+            char ibuf[64];
+            snprintf(ibuf, sizeof(ibuf), "<image> %zu bytes", r->text_len);
+            ui_text(app, ibuf, rect.x + pad, title_y, title_sz, RAYWHITE);
+        }
     } else if (r->text_len == 0) {
         ui_text(app, T(app, "<пусто>", "<empty>"), rect.x + pad, title_y, title_sz, (Color){ 130, 135, 145, 255 });
     } else {
@@ -1029,13 +1178,15 @@ static void draw_record_card(App *app, CPRec *r, Rectangle rect, bool hov, bool 
              r->source_process[0] ? r->source_process : "unknown",
              (unsigned long long)r->use_count, r->text_len);
     fit_text(app, meta, max_text_w, meta_sz, meta_fit, sizeof(meta_fit));
-    ui_text(app, meta_fit, rect.x + pad, meta_y, meta_sz, (Color){ 155, 160, 170, 255 });
+    float meta_y_draw = (r->format == 1) ? (rect.y + rect.height - 18.0f) : meta_y;
+    ui_text(app, meta_fit, rect.x + pad, meta_y_draw, meta_sz, (Color){ 155, 160, 170, 255 });
 
     if (r->pinned) ui_text(app, "*", rect.x + rect.width - 22, rect.y + 4, 22, (Color){ 240, 200, 60, 255 });
 
     Vector2 mp = GetMousePosition();
     bool hovered = !modal && !over_menu && CheckCollisionPointRec(mp, rect);
     if (hovered) SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+    if (hovered && r->format == 1) app->hover_preview_index = index;
 
     bool ctrl_down = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
     bool is_selected = multi_contains(app, r->uuid);
@@ -1220,8 +1371,9 @@ static void draw_ui(App *app) {
     int sw = GetScreenWidth();
     int sh = GetScreenHeight();
     SetMouseCursor(MOUSE_CURSOR_DEFAULT);
+    app->hover_preview_index = -1;
 
-    bool modal = app->edit_open || app->stats_open;
+    bool modal = app->edit_open || app->stats_open || app->photo_preview_open;
 
     if (!IsMouseButtonDown(MOUSE_LEFT_BUTTON)) {
         app->vscroll_dragging = false;
@@ -1232,6 +1384,7 @@ static void draw_ui(App *app) {
     if (IsKeyPressed(KEY_ESCAPE)) {
         if (app->edit_open) edit_close(app);
         else if (app->stats_open) app->stats_open = false;
+        else if (app->photo_preview_open) app->photo_preview_open = false;
     }
 
     if (!modal && app->selected_count > 0 && IsKeyPressed(KEY_DELETE)) {
@@ -1246,6 +1399,7 @@ static void draw_ui(App *app) {
     Rectangle btn_set = { 48, 8, 32, 32 };
     Rectangle btn_del = { 88, 8, 32, 32 };
     Rectangle btn_lic = { 128, 8, 32, 32 };
+    Rectangle btn_gh = { (float)sw - 80, 8, 32, 32 };
     Rectangle btn_close = { (float)sw - 40, 8, 32, 32 };
 
     Vector2 mp = GetMousePosition();
@@ -1253,12 +1407,14 @@ static void draw_ui(App *app) {
     bool hov_set = CheckCollisionPointRec(mp, btn_set);
     bool hov_del = CheckCollisionPointRec(mp, btn_del);
     bool hov_lic = CheckCollisionPointRec(mp, btn_lic);
+    bool hov_gh = CheckCollisionPointRec(mp, btn_gh);
     bool hov_cls = CheckCollisionPointRec(mp, btn_close);
 
     draw_icon_button(app, btn_add, "+", hov_add, (Color){ 50, 54, 64, 255 }, 0);
     draw_icon_button(app, btn_set, "*", hov_set, (Color){ 50, 54, 64, 255 }, 1);
     draw_icon_button(app, btn_del, "D", hov_del, (Color){ 50, 54, 64, 255 }, 2);
     draw_icon_button(app, btn_lic, "i", hov_lic, (Color){ 50, 54, 64, 255 }, 4);
+    draw_icon_button(app, btn_gh, "gh", hov_gh, (Color){ 50, 54, 64, 255 }, 5);
     draw_icon_button(app, btn_close, "x", hov_cls, (Color){ 70, 40, 40, 255 }, 3);
 
     // Кнопка массового удаления при мультивыборе
@@ -1289,6 +1445,7 @@ static void draw_ui(App *app) {
                 !CheckCollisionPointRec(mp, btn_add) &&
                 !CheckCollisionPointRec(mp, btn_set) &&
                 !CheckCollisionPointRec(mp, btn_del) &&
+                !CheckCollisionPointRec(mp, btn_gh) &&
                 !CheckCollisionPointRec(mp, btn_close)) {
                 app->dragging = true; app->drag_offset = mp;
             }
@@ -1330,6 +1487,9 @@ static void draw_ui(App *app) {
             }
             if (CheckCollisionPointRec(mp, btn_close)) {
                 sys_hide_window(); app->window_visible = false;
+            }
+            if (CheckCollisionPointRec(mp, btn_gh)) {
+                sys_open_url("https://github.com/iamtowvee/bcw/");
             }
         }
     }
@@ -1442,13 +1602,15 @@ static void draw_ui(App *app) {
             CPRec *r = visible_at_newest(&app->store, app->menu_index);
             if (!r) app->menu_open = false;
             else {
-                const char *items_ru[7] = {
+                const char *items_ru[8] = {
                     "Использовать", "Вставить как последнюю", "Добавить в категорию",
-                    "Изменить", "Статистика", r->pinned ? "Открепить" : "Закрепить", "Удалить"
+                    "Изменить", r->format == 1 ? "Просмотр фото" : "Статистика",
+                    r->pinned ? "Открепить" : "Закрепить", "Удалить", ""
                 };
-                const char *items_en[7] = {
+                const char *items_en[8] = {
                     "Use", "Paste as last", "Add to category",
-                    "Edit", "Stats", r->pinned ? "Unpin" : "Pin", "Delete"
+                    "Edit", r->format == 1 ? "Photo Preview" : "Stats",
+                    r->pinned ? "Unpin" : "Pin", "Delete", ""
                 };
                 const char **items = (app->ui_lang == LANG_EN) ? items_en : items_ru;
                 int item_count = 7; float ih = 26.0f;
@@ -1472,6 +1634,11 @@ static void draw_ui(App *app) {
                                 if (r->format == 0) edit_start(app, r->uuid);
                                 break;
                             case 4: {
+                                if (r->format == 1) {
+                                    strncpy(app->photo_preview_uuid, r->uuid, CP_UUID_LEN);
+                                    app->photo_preview_open = true;
+                                    break;
+                                }
                                 char tbuf[64];
                                 time_t tt = r->copied_at;
                                 struct tm *lt = localtime(&tt);
@@ -1527,20 +1694,52 @@ static void draw_ui(App *app) {
             if (y + row_h < list_y || y > sh) continue;
             Rectangle row = { 8, (float)y, area_w - 16, (float)row_h - 6 };
             bool hov = !modal && CheckCollisionPointRec(mp, row);
+            if (hov && r->format == 1) app->hover_preview_index = i;
             Color bg = hov ? (Color){ 48, 52, 62, 255 } : (Color){ 36, 39, 46, 255 };
             DrawRectangleRounded(row, 0.15f, 6, bg);
 
-            char single[1024], fitted[256];
-            if (r->format == 1) {
-                snprintf(single, sizeof(single), "<image> %zu bytes", r->text_len);
-            } else {
-                sanitize_preview(r->text, single, sizeof(single));
-            }
-            fit_text(app, single, row.width - 24.0f, 18, fitted, sizeof(fitted));
-            ui_text(app, fitted, row.x + 12, row.y + 8, 18, (Color){ 170, 175, 185, 255 });
-            ui_text(app, T(app, "клик чтобы восстановить", "click to restore"), row.x + 12, row.y + 34, 12, (Color){ 110, 150, 110, 255 });
+            // Резервируем 20px внизу под текст "клик чтобы восстановить"
+            float img_h = row.height - 22.0f;
+            if (img_h < 10.0f) img_h = 10.0f;
 
-            if (!modal && IsMouseButtonPressed(MOUSE_LEFT_BUTTON) && hov) cprec_restore(&app->store, r->uuid);
+            if (r->format == 1) {
+                if (r->preview_tex == NULL && !r->preview_failed) {
+                    Texture2D tex = {0};
+                    if (dib_to_texture((const unsigned char*)r->text, r->text_len, &tex)) {
+                        Texture2D *ptex = (Texture2D*)malloc(sizeof(Texture2D));
+                        if (ptex) { *ptex = tex; r->preview_tex = ptex; r->preview_w = tex.width; r->preview_h = tex.height; }
+                        else { UnloadTexture(tex); r->preview_failed = true; }
+                    } else r->preview_failed = true;
+                }
+                if (r->preview_tex) {
+                    Texture2D *ptex = (Texture2D*)r->preview_tex;
+                    float avail_w = row.width - 24.0f;
+                    float avail_h = img_h;
+                    float sc = avail_w / (float)ptex->width;
+                    float sc_h = avail_h / (float)ptex->height;
+                    if (sc_h < sc) sc = sc_h;
+                    float dw = ptex->width * sc, dh = ptex->height * sc;
+                    Rectangle src = { 0, 0, (float)ptex->width, (float)ptex->height };
+                    Rectangle dst = { row.x + 12, row.y + 4, dw, dh };
+                    DrawTexturePro(*ptex, src, dst, (Vector2){ 0, 0 }, 0.0f, RAYWHITE);
+                } else {
+                    char single[64];
+                    snprintf(single, sizeof(single), "<image> %zu bytes", r->text_len);
+                    ui_text(app, single, row.x + 12, row.y + 6, 18, (Color){ 170, 175, 185, 255 });
+                }
+            } else {
+                char single[1024], fitted[256];
+                sanitize_preview(r->text, single, sizeof(single));
+                fit_text(app, single, row.width - 24.0f, 18, fitted, sizeof(fitted));
+                ui_text(app, fitted, row.x + 12, row.y + 6, 18, (Color){ 170, 175, 185, 255 });
+            }
+
+            // Текст в самом низу карточки, под картинкой
+            ui_text(app, T(app, "клик чтобы восстановить", "click to restore"),
+                    row.x + 12, row.y + row.height - 18.0f, 12, (Color){ 110, 150, 110, 255 });
+
+            if (!modal && IsMouseButtonPressed(MOUSE_LEFT_BUTTON) && hov)
+                cprec_restore(&app->store, r->uuid);
         }
         EndScissorMode();
 
@@ -1867,6 +2066,29 @@ static void draw_ui(App *app) {
         }
         y += row_h;
 
+        // Hover preview
+        if (!narrow) {
+            ui_text(app, T(app, "Превью при наведении:", "Hover preview:"), pad_x, y + 6, 16, RAYWHITE);
+            bool clicked = false;
+            draw_adaptive_button(app, app->hover_preview_enabled ? T(app, "Да", "Yes") : T(app, "Нет", "No"),
+                                 pad_x + avail_w - 96.0f, y, 80, 28,
+                                 app->hover_preview_enabled ? (Color){ 60, 140, 80, 255 } : (Color){ 90, 60, 60, 255 },
+                                 app->hover_preview_enabled ? (Color){ 75, 165, 95, 255 } : (Color){ 110, 75, 75, 255 },
+                                 !modal, &clicked);
+            if (clicked) { app->hover_preview_enabled = !app->hover_preview_enabled; save_config(app); }
+        } else {
+            ui_text(app, T(app, "Превью при наведении:", "Hover preview:"), pad_x, y, 16, RAYWHITE);
+            y += 24;
+            bool clicked = false;
+            draw_adaptive_button(app, app->hover_preview_enabled ? T(app, "Да", "Yes") : T(app, "Нет", "No"),
+                                 pad_x, y, 80, 28,
+                                 app->hover_preview_enabled ? (Color){ 60, 140, 80, 255 } : (Color){ 90, 60, 60, 255 },
+                                 app->hover_preview_enabled ? (Color){ 75, 165, 95, 255 } : (Color){ 110, 75, 75, 255 },
+                                 !modal, &clicked);
+            if (clicked) { app->hover_preview_enabled = !app->hover_preview_enabled; save_config(app); }
+        }
+        y += narrow ? row_h + 24 : row_h;
+
         // Window width
         {
             ui_text(app, T(app, "Ширина окна:", "Window width:"), pad_x, y + 6, 16, RAYWHITE);
@@ -1980,6 +2202,126 @@ static void draw_ui(App *app) {
         if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON) && hov) app->stats_open = false;
     }
 
+    // ----- Hover preview (увеличенное превью при наведении на картинку) -----
+    if (!modal && app->hover_preview_enabled && app->hover_preview_index >= 0 &&
+        app->view == VIEW_LIST) {
+        CPRec *r = visible_at_newest(&app->store, app->hover_preview_index);
+        if (r && r->format == 1 && r->preview_tex) {
+            Texture2D *ptex = (Texture2D*)r->preview_tex;
+            Vector2 mouse = GetMousePosition();
+            float max_w = sw * 0.6f;
+            float max_h = sh * 0.6f;
+            float sc = max_w / (float)ptex->width;
+            float sc_h = max_h / (float)ptex->height;
+            if (sc_h < sc) sc = sc_h;
+            if (sc > 1.0f) sc = 1.0f; // не увеличиваем сверх оригинала
+            float dw = ptex->width * sc;
+            float dh = ptex->height * sc;
+            float px = mouse.x + 16.0f;
+            float py = mouse.y + 16.0f;
+            if (px + dw > sw - 8) px = sw - 8 - dw;
+            if (py + dh > sh - 8) py = sh - 8 - dh;
+            if (px < 8) px = 8;
+            if (py < 8) py = 8;
+            Rectangle box = { px, py, dw, dh };
+            DrawRectangleRounded((Rectangle){ px - 6, py - 6, dw + 12, dh + 12 }, 0.05f, 4, (Color){ 20, 22, 28, 240 });
+            DrawRectangleRoundedLinesEx((Rectangle){ px - 6, py - 6, dw + 12, dh + 12 }, 0.05f, 4, 1.0f, (Color){ 90, 96, 110, 255 });
+            Rectangle src = { 0, 0, (float)ptex->width, (float)ptex->height };
+            DrawTexturePro(*ptex, src, box, (Vector2){ 0, 0 }, 0.0f, RAYWHITE);
+        }
+    }
+
+    // ----- Hover preview для удалённых -----
+    if (!modal && app->hover_preview_enabled && app->hover_preview_index >= 0 &&
+        app->view == VIEW_DELETED) {
+        CPRec *r = deleted_at(&app->store, app->hover_preview_index);
+        if (r && r->format == 1 && r->preview_tex) {
+            Texture2D *ptex = (Texture2D*)r->preview_tex;
+            Vector2 mouse = GetMousePosition();
+            float max_w = sw * 0.6f;
+            float max_h = sh * 0.6f;
+            float sc = max_w / (float)ptex->width;
+            float sc_h = max_h / (float)ptex->height;
+            if (sc_h < sc) sc = sc_h;
+            if (sc > 1.0f) sc = 1.0f;
+            float dw = ptex->width * sc, dh = ptex->height * sc;
+            float px = mouse.x + 16.0f, py = mouse.y + 16.0f;
+            if (px + dw > sw - 8) px = sw - 8 - dw;
+            if (py + dh > sh - 8) py = sh - 8 - dh;
+            if (px < 8) px = 8;
+            if (py < 8) py = 8;
+            Rectangle box = { px, py, dw, dh };
+            DrawRectangleRounded((Rectangle){ px - 6, py - 6, dw + 12, dh + 12 }, 0.05f, 4, (Color){ 20, 22, 28, 240 });
+            DrawRectangleRoundedLinesEx((Rectangle){ px - 6, py - 6, dw + 12, dh + 12 }, 0.05f, 4, 1.0f, (Color){ 90, 96, 110, 255 });
+            Rectangle src = { 0, 0, (float)ptex->width, (float)ptex->height };
+            DrawTexturePro(*ptex, src, box, (Vector2){ 0, 0 }, 0.0f, RAYWHITE);
+        }
+    }
+
+    // ----- Photo Preview modal -----
+    if (app->photo_preview_open) {
+        DrawRectangle(0, 0, sw, sh, (Color){ 0, 0, 0, 180 });
+        CPRec *r = cprec_find(&app->store, app->photo_preview_uuid);
+        if (!r || r->format != 1) {
+            app->photo_preview_open = false;
+        } else {
+            if (r->preview_tex == NULL && !r->preview_failed) {
+                Texture2D tex = {0};
+                if (dib_to_texture((const unsigned char*)r->text, r->text_len, &tex)) {
+                    Texture2D *ptex = (Texture2D*)malloc(sizeof(Texture2D));
+                    if (ptex) { *ptex = tex; r->preview_tex = ptex; r->preview_w = tex.width; r->preview_h = tex.height; }
+                    else { UnloadTexture(tex); r->preview_failed = true; }
+                } else r->preview_failed = true;
+            }
+
+            int mw = sw - 80, mh = sh - 80;
+            if (mw < 200) mw = 200;
+            if (mh < 200) mh = 200;
+            Rectangle box = { (sw - mw) / 2.0f, (sh - mh) / 2.0f, (float)mw, (float)mh };
+            DrawRectangleRounded(box, 0.04f, 6, (Color){ 32, 36, 44, 255 });
+            DrawRectangleRoundedLinesEx(box, 0.04f, 6, 1.0f, (Color){ 90, 96, 110, 255 });
+
+            // нижняя панель под кнопку
+            float bottom_h = 44.0f;
+
+            if (r->preview_tex) {
+                Texture2D *ptex = (Texture2D*)r->preview_tex;
+                float avail_w = box.width - 24.0f;
+                float avail_h = box.height - 24.0f - bottom_h;
+                float sc = avail_w / (float)ptex->width;
+                float sc_h = avail_h / (float)ptex->height;
+                if (sc_h < sc) sc = sc_h;
+                float dw = ptex->width * sc, dh = ptex->height * sc;
+                Rectangle src = { 0, 0, (float)ptex->width, (float)ptex->height };
+                Rectangle dst = {
+                    box.x + (box.width - dw) * 0.5f,
+                    box.y + 12.0f + (avail_h - dh) * 0.5f,
+                    dw, dh
+                };
+                DrawTexturePro(*ptex, src, dst, (Vector2){ 0, 0 }, 0.0f, RAYWHITE);
+            } else {
+                ui_text(app, T(app, "Не удалось загрузить изображение", "Failed to load image"),
+                        box.x + 16, box.y + 48, 16, (Color){ 220, 100, 100, 255 });
+            }
+
+            // Кнопка Close ПОД картинкой
+            Rectangle close_btn = {
+                box.x + (box.width - 120.0f) * 0.5f,
+                box.y + box.height - bottom_h + 8.0f,
+                120.0f, 28.0f
+            };
+            bool hov = CheckCollisionPointRec(mp, close_btn);
+            if (hov) SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+            DrawRectangleRounded(close_btn, 0.2f, 6, hov ? (Color){ 90, 60, 60, 255 } : (Color){ 60, 45, 45, 255 });
+            ui_text_centered(app, T(app, "Закрыть", "Close"), close_btn, 16, RAYWHITE);
+
+            if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
+                if (hov) app->photo_preview_open = false;
+                else if (!CheckCollisionPointRec(mp, box)) app->photo_preview_open = false;
+            }
+        }
+    }
+
     edit_draw(app, sw, sh);
 }
 
@@ -2075,6 +2417,9 @@ int app_run(void) {
     app.win_height = GetScreenHeight();
     save_config(&app);
     cprec_save(&app.store, store_path);
+    for (size_t i = 0; i < app.store.record_count; i++)
+        free_record_preview(app.store.records[i]);
+    cprec_store_free(&app.store);
     cprec_store_free(&app.store);
 
     for (size_t i = 0; i < app.selected_count; i++) free(app.selected_uuids[i]);

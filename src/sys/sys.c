@@ -539,3 +539,8 @@ void sys_tray_set_tip(const char *tip) {
 bool sys_tray_quit_requested(void) {
     return g_tray_quit;
 }
+
+void sys_open_url(const char *url) {
+    if (!url || !url[0]) return;
+    ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+}
