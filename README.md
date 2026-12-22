@@ -16,7 +16,7 @@ A Windows program that adds an enhanced clipboard.
 
 Distributed under MIT License
 
-[License File](https://github.com/iamtowvee/bcw/blob/main/LICENSE)
+[License File](https://github.com/iamtowvee/BloomClipWindow/blob/main/LICENSE)
 
 # Building
 
